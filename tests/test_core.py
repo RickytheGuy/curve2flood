@@ -954,6 +954,25 @@ def test_a_vrt_of_the_burned_dem_differs_when_the_bathymetry_does(tmp_path):
     assert texts[0] == texts[2] != texts[1]
 
 
+def test_a_vrt_written_through_a_link_to_its_folder_reads_from_anywhere(tmp_path):
+    """Its relative paths lead out of the folder itself, not of the link."""
+    folder = tmp_path / "a" / "b" / "out"
+    folder.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(folder.parent)
+    dem = np.full((5, 6), 100.0, np.float32)
+    bathy = np.full(dem.shape, np.float32(np.nan))
+    bathy[2, 1:5] = 97.0
+    _write(folder / "dem.tif", dem, gdal.GDT_Float32)
+    _write(folder / "arc.tif", bathy, gdal.GDT_Float32)
+    for written, read in ((folder, link / "out"), (link / "out", folder)):
+        for inputs in (folder, link / "out"):
+            Curve2Flood_MainFunction(args={"DEM_File": inputs / "dem.tif", "BATHY_Out_File": inputs / "arc.tif",
+                                           "FSOutBATHY": written / "burned.vrt"}, quiet=True)
+            burned = gdal.Open(str(read / "burned.vrt")).ReadAsArray()
+            assert np.array_equal(burned, np.where(np.isnan(bathy), dem, bathy))
+
+
 def test_the_water_surface_is_the_depth_over_the_dem():
     depth = np.array([[1.0, 0.0, np.nan], [2.0, 0.5, 1.0]], dtype=np.float32)
     dem = np.array([[10.0, 10.0, 10.0], [12.0, -9999.0, 11.0]], dtype=np.float32)

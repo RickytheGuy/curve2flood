@@ -78,7 +78,8 @@ def write_overlay(path: str | Path, base: str | Path, layer: str | Path, data_ty
     """Write a VRT that reads as ``layer`` over ``base``: band 1 of ``layer`` where it isn't ``layer_nodata``, and
     of ``base`` elsewhere, without a copy of either.
 
-    The three share a grid.  Both files are named relative to the VRT's folder, so the folders can be moved together.
+    The three share a grid.  Both files are named relative to the VRT's folder, so the folders can be moved together,
+    from where the folders are, not from a link to one: ``..`` leads out of the folder itself.
     The VRT holds the layer's SHA-1, so that it differs whenever what it reads as does.
     """
     path = os.path.abspath(path)
@@ -88,7 +89,8 @@ def write_overlay(path: str | Path, base: str | Path, layer: str | Path, data_ty
 
     def source(kind: str, file: str, nodata: str = "") -> str:
         try:
-            relative, name = 1, Path(os.path.relpath(file, os.path.dirname(path))).as_posix()
+            folder = os.path.realpath(os.path.dirname(path))
+            relative, name = 1, Path(os.path.relpath(os.path.realpath(file), folder)).as_posix()
         except ValueError:  # on another drive, on Windows
             relative, name = 0, os.path.abspath(file)
         return (f'    <{kind}>\n      <SourceFilename relativeToVRT="{relative}">{escape(name)}</SourceFilename>\n'
