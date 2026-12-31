@@ -124,6 +124,10 @@ class Config:
     # Water shallower than this (m) floods nothing: a stream's water that just tops a rise beside it leaves a film of
     # a few millimetres over everything downhill (see _make_fldpln_flood_map)
     fldpln_min_flood_depth: float = 0.01
+    # A depression of the DEM takes no more water than the largest river that reaches it brings in this many days at its
+    # flow, and one that needs longer to fill floods only its lowest ground (see curve2flood.spreaders.fldpln.hollows).
+    # 0 for no limit: each fills to its rim as soon as water reaches it
+    fldpln_fill_days: float = 10.0
 
     # Multi-point interpolation mapper (see multi_point_options)
     mpi_topwidth_threshold_m: float = 200.0
@@ -264,6 +268,8 @@ class Config:
                 raise ValueError(f'{key} must be finite and positive, not {value!r}.')
         if not math.isfinite(self.fldpln_min_flood_depth) or self.fldpln_min_flood_depth < 0.0:
             raise ValueError(f'FLDPLN_Min_Flood_Depth must be finite and 0 or more, not {self.fldpln_min_flood_depth!r}.')
+        if not math.isfinite(self.fldpln_fill_days) or self.fldpln_fill_days < 0.0:
+            raise ValueError(f'FLDPLN_Fill_Days must be finite and 0 or more, not {self.fldpln_fill_days!r}.')
         for key, (lowest, inclusive) in _MPI_LOWER_BOUNDS.items():
             value = getattr(self, key.lower())
             if not math.isfinite(value) or value < lowest or (value == lowest and not inclusive):

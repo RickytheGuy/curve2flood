@@ -284,6 +284,7 @@ def test_set_depth_needs_the_stream_raster_not_flows() -> None:
         pytest.param({"TW_MultFact": 0}, "TW_MultFact must be finite and positive", id="tw-multfact"),
         pytest.param({"TopWidthPlausibleLimit": "nan"}, "TopWidthPlausibleLimit must be finite and positive", id="plausible-limit"),
         pytest.param({"FLDPLN_Min_Flood_Depth": -0.01}, "FLDPLN_Min_Flood_Depth must be finite and 0 or more", id="min-flood-depth"),
+        pytest.param({"FLDPLN_Fill_Days": -1}, "FLDPLN_Fill_Days must be finite and 0 or more", id="fill-days"),
     ],
 )
 def test_invalid_options_are_rejected(overrides: dict, message: str) -> None:

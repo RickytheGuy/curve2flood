@@ -53,7 +53,8 @@ kernel-weighted mapper; the multi-point mapper reads the rating curves at its ow
 [Multi-Point Interpolation Mapper](multi_point.md)). The top width at baseflow is read at the flow ARC writes just
 below `QBaseflow` in its place (up to 0.0015 m³/s below it), or else at the first flow at or above it. Within each
 reach, the cells below the 1st or above the 99th percentile of top width or velocity are left
-out as outliers.
+out as outliers, except by the FLDPLN mapper, whose segments each flood at the median of their cells: which cells are
+outliers changes with the flow, and a short segment left without any flooded nothing.
 
 **The curve file** (`Print_Curve_File`) has, for each stream cell, power laws fitted to its rating curve:
 

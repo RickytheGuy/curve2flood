@@ -1,5 +1,7 @@
 """Small tests of stochastic flood maps: the flows' perturbations, and each mapper's simulations mapped together, to
 the last bit, as the flow events they stand for are mapped one at a time."""
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -323,8 +325,9 @@ def _reach_inputs(rng):
     return fdr, stream_info, vdt, pixels, segment
 
 
+@pytest.mark.parametrize("drop_outliers", [True, False])
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
-def test_every_simulation_s_segment_depths_are_segment_depths_of_its_table(tmp_path, seed):
+def test_every_simulation_s_segment_depths_are_segment_depths_of_its_table(tmp_path, seed, drop_outliers):
     """The reaches walked once for all the simulations, each one's depths are segment_depths' of its own table:
     unmeasured pixels interpolated within their segment, a median a segment."""
     rng = np.random.default_rng(seed)
@@ -334,12 +337,38 @@ def test_every_simulation_s_segment_depths_are_segment_depths_of_its_table(tmp_p
                                 tmp_path / "library.parquet")
     sources = mapping.library_sources(str(tmp_path / "library.parquet"), fdr.size)
     flows = stochastic.simulation_flows({7: 40.0, 9: 12.0}, 30, 0.6, 0.5, seed)
-    together = simulate_vdt(vdt, flows.reach_ids, flows.flows, 1.0)
+    together = simulate_vdt(vdt, flows.reach_ids, flows.flows, 1.0, drop_outliers=drop_outliers)
     dofs = mapping.simulation_segment_depths(together, vdt, fdr, stream_info, sources)
     for s in range(30):
-        alone = mapping.segment_depths(calculate_interpolated_vdt(vdt, flows.event(s), 1.0), fdr, stream_info,
-                                       sources)
+        alone = mapping.segment_depths(calculate_interpolated_vdt(vdt, flows.event(s), 1.0, drop_outliers), fdr,
+                                       stream_info, sources)
         assert np.array_equal(dofs[s], alone, equal_nan=True), s
+
+
+def test_a_segment_still_floods_at_a_flow_its_cells_are_outliers_at(tmp_path):
+    """A reach of 120 cells whose last, a segment of its own, is its fastest at the larger flow alone. It was dropped
+    there as an outlier, and its segment flooded at the smaller flow and not at the larger."""
+    n = 120
+    fdr = np.zeros((1, n + 1), np.uint8)
+    fdr[0, :n] = 2  # east
+    pixels = np.arange(n, dtype=np.int32)
+    fldpln_library.save_library({"FSP": pixels, "FPP": pixels, "DTF": np.zeros(n, np.float32),
+                                 "segment": (pixels == n - 1).astype(np.int32), "fill": np.zeros(n, np.float32)},
+                                tmp_path / "library.parquet")
+    speed = 1.0 + 0.001 * np.arange(n)
+    vdt = pl.DataFrame({"COMID": 1, "Row": 0, "Col": pixels, "Elev": 100.0, "QBaseflow": 1.0, "Slope": 0.01,
+                        "q_1": 10.0, "q_2": 20.0, "t_1": 5.0, "t_2": 10.0, "wse_1": 101.0, "wse_2": 102.0,
+                        "v_1": np.where(pixels < n - 1, speed, 1.05), "v_2": np.where(pixels < n - 1, speed, 9.0)})
+    inputs = SimpleNamespace(flow_dir=fdr, stream_info=pl.DataFrame({"start_pixel": [0], "end_pixel": [n - 1],
+                                                                     "length": [n], "stream_id": [1]}),
+                             sources=mapping.library_sources(str(tmp_path / "library.parquet"), fdr.size))
+    config = SimpleNamespace(tw_multfact=1.0)
+    for flow, depth in ((10.0, 1.0), (20.0, 2.0)):
+        dof = core._fldpln_event_depths(config, vdt, {1: flow}, None, None, inputs)
+        assert dof.tolist() == pytest.approx([depth, depth]), flow
+    simulated = stochastic.simulation_flows({1: 20.0}, 1, 0.0, 0.0, 0)
+    dof, = core._fldpln_simulation_depths(config, vdt, simulated, None, None, inputs)
+    assert dof.tolist() == pytest.approx([2.0, 2.0])
 
 
 # --------------------------------------------------------------------------

@@ -18,6 +18,7 @@ from curve2flood._log import LOG
 from curve2flood._raster import Grid, decoding_threads, open_raster, read_array
 from curve2flood.config import is_parquet
 
+from .hollows import HollowFinder
 from .library_writer import METADATA_VERSION, LibraryWriter, fill_footer
 from .solvers import (
     SOLVERS,
@@ -274,7 +275,7 @@ def build_fldpln_library(
     nrows, ncols = filled_dem_array.shape
     cell_size = _cell_size_metres(filled_dem) if split else None
     # The profiles are read before bg_mask is applied: a lake on the stream is a flat, not a gap
-    segments, segment_depths, n_split = _segments(
+    segments, reaches, segment_depths, n_split = _segments(
         stream_info.values.astype(np.int64), stream_ids, max_depths, flow_direction_array.ravel(), nrows, ncols,
         max_reach_length, cell_size, vdt_depth, fldmx, filled_dem_array.ravel(), max_profile_deviation, bg)
     if n_split:
@@ -314,6 +315,14 @@ def build_fldpln_library(
 
     fill_depth = _fill_depth(dem, filled_dem_array, bg)
 
+    # A Parquet library also keeps the hollows of the DEM, and what reaches them, in its footer (see hollows)
+    hollows = None
+    if is_parquet(library_file):
+        dx, dy = _cell_size_metres(filled_dem)
+        hollows = HollowFinder(filled_dem_array, _dense(fill_depth, nrows, ncols), flow_direction_array,
+                               _network_pixels(network, flow_direction_array.ravel(), nrows, ncols),
+                               None if water_mask is None else water_mask > 0, segments, reaches, dx * dy, fldmx)
+
     # The iterative solver solves every segment on the whole raster, each
     # thread with its own workspace (see Workspace); the rasters with the
     # windows' halo are shared
@@ -324,8 +333,10 @@ def build_fldpln_library(
         # only its shape
         filled_dem_array = halo_fil.reshape(nrows + 2, ncols + 2)[1:-1, 1:-1]
         halo_fdr = _crop(flow_direction_array, 0, nrows, 0, ncols, np.uint8(0)).ravel()
-        halo = (halo_fil, halo_fdr, *_neighbour_bits_parallel(halo_fil, halo_fdr, ncols + 2, bg),
-                _channel_lookup(channel, nrows * ncols))
+        lookup = _channel_lookup(channel, nrows * ncols)
+        halo = (halo_fil, halo_fdr, *_neighbour_bits_parallel(halo_fil, halo_fdr, ncols + 2, bg), lookup,
+                _downstream_paths(segments[:, 1], flow_direction_array, *lookup))
+        
     local = threading.local()
 
     def solve(task):
@@ -353,7 +364,8 @@ def build_fldpln_library(
     # A Parquet library keeps each cell's fill once, in its footer (see fill_footer), rather than in every row of
     # the cell: the cells with a row, marked as the rows are made, and their fills once they all are
     in_library = np.zeros(grid.nrows * grid.ncols, dtype=np.bool_) if is_parquet(library_file) else None
-    footer = None if in_library is None else lambda: _fill_footer(fill_depth, in_library)
+    footer = None if in_library is None else lambda: (_fill_footer(fill_depth, in_library)
+                                                      | hollows.hollows(in_library).footer())
     with LibraryWriter(library_file, background=True, metadata=metadata, footer=footer) as writer, \
             (ThreadPoolExecutor(processes) if parallel else contextlib.nullcontext()) as pool:
         if parallel:
@@ -364,7 +376,7 @@ def build_fldpln_library(
         for task, (fsp, fpp, dtf, limit) in zip(args, results):
             if limit is not None:
                 limits.append(limit)
-            writer.write_later(_library_rows, task[0], fsp, fpp, dtf, fill_depth, in_library)
+            writer.write_later(_library_rows, task[0], fsp, fpp, dtf, fill_depth, in_library, hollows)
 
     if limits:
         LOG.info(f"{len(limits)} of {len(args)} stream segments reached max_cells_per_segment={max_cells:,}; "
@@ -372,11 +384,15 @@ def build_fldpln_library(
                  f"(median {np.median(limits):.2f} m).")
         
 def _library_rows(segment: int, fsp: np.ndarray, fpp: np.ndarray, dtf: np.ndarray,
-                  fill_depth: "np.ndarray | SparseFill", in_library: np.ndarray | None = None) -> dict[str, np.ndarray]:
+                  fill_depth: "np.ndarray | SparseFill", in_library: np.ndarray | None = None,
+                  hollows: HollowFinder | None = None) -> dict[str, np.ndarray]:
     """One segment's library rows, sorted by FSP and then FPP (which compresses well), with each cell's fill from
     the flat ``fill_depth`` (or ``SparseFill``).  Cells without a DEM value (a NaN fill) never flood, and are left out.
     With ``in_library`` (flat), the rows' cells are marked in it instead, and the rows have no fill: a Parquet library
-    keeps it in its footer (see ``_fill_footer``)."""
+    keeps it in its footer (see ``_fill_footer``), and the ``hollows`` they reach (``HollowFinder.add``)."""
+    if hollows is not None:
+        hollows.add(segment, fpp, dtf)
+        
     order = np.lexsort((fpp, fsp))
     # Looked up in the cells' own order, ascending as the solvers give them, and then put in the rows'
     fill = fill_depth[fpp][order]
@@ -527,16 +543,17 @@ def _cell_size_metres(raster: str) -> tuple[float, float]:
 def _segments(stream_info: np.ndarray, stream_ids: np.ndarray, max_depths, flat_fdr: np.ndarray,
               nrows: int, ncols: int, max_length: float | None, cell_size: tuple[float, float] | None,
               vdt_depth: dict[int, float], fldmx: float, flat_fil: np.ndarray | None = None,
-              max_deviation: float | None = None, bg: float = -9999) -> tuple[np.ndarray, list[float], int]:
-    """The segments to solve: ``(start_pixel, end_pixel, length, segment)`` rows numbered from 0, each one's depth
-    cap, and how many reaches were split.
+              max_deviation: float | None = None, bg: float = -9999
+              ) -> tuple[np.ndarray, list[int], list[float], int]:
+    """The segments to solve: ``(start_pixel, end_pixel, length, segment)`` rows numbered from 0, the reach
+    each is a piece of, its depth cap, and how many reaches were split.
 
     A segment cut from a reach floods as deep as the deepest VDT water among its own pixels (at most ``fldmx``), or
     as deep as its reach when it has no VDT cell (the mapper floods no such segment, but the library may be mapped with
     another VDT database). ``flat_fil`` is the
     filled DEM, for ``max_deviation``; stream pixels without a value there are left out of the profile.
     """
-    rows, caps = [], []
+    rows, reaches, caps = [], [], []
     n_split = 0
     by_id = {int(r[3]): r for r in stream_info}
     for stream_id, cap in zip(stream_ids, max_depths):
@@ -562,8 +579,9 @@ def _segments(stream_info: np.ndarray, stream_ids: np.ndarray, max_depths, flat_
                 depths = [vdt_depth[p] for p in pixels.tolist() if p in vdt_depth]
                 piece_cap = min(max(depths), fldmx) if depths else cap
             rows.append((start, end, length, len(rows)))
+            reaches.append(int(stream_id))
             caps.append(piece_cap)
-    return np.array(rows, dtype=np.int64).reshape(-1, 4), caps, n_split
+    return np.array(rows, dtype=np.int64).reshape(-1, 4), reaches, caps, n_split
 
 
 def _fill_depth(dem: str, filled_dem: np.ndarray, bg: float) -> "np.ndarray | SparseFill":
@@ -609,6 +627,14 @@ def _fill_depth(dem: str, filled_dem: np.ndarray, bg: float) -> "np.ndarray | Sp
         return dense.ravel()
     
     return SparseFill(np.cumsum(counts), np.concatenate(cols), np.concatenate(values), ncols)
+
+def _dense(fill_depth: "np.ndarray | SparseFill", nrows: int, ncols: int) -> np.ndarray:
+    """``_fill_depth``'s fill as a flat raster."""
+    if isinstance(fill_depth, SparseFill):
+        return _densify(nrows, ncols, fill_depth.starts, fill_depth.cols, fill_depth.values).ravel()
+
+    return fill_depth
+
 
 def _crop(arr2d: np.ndarray, r0: int, r1: int, c0: int, c1: int, fill) -> np.ndarray:
     """Crop ``[r0, r1) x [c0, c1)`` into an array with a one-cell ``fill`` halo."""
@@ -740,8 +766,13 @@ def _segment_rows(filled_dem: np.ndarray, flow_direction: np.ndarray, stream_id:
     global_max_wse = np.finfo(np.float32).max if not global_max_wse else 0.99999 * global_max_wse
 
     flat_fdr = flow_direction.ravel()
+    row = _segment_row(stream_id, stream_info)
+    stream_info = stream_info[row:row + 1]
     stream_pixels = _segment_pixels(stream_id, stream_info, flat_fdr, nrows, ncols)
-    downstream = _downstream_exclusion(stream_id, stream_info, flat_fdr, nrows, ncols)
+    if workspace is None or workspace.paths is None:
+        downstream = _downstream_exclusion(stream_id, stream_info, flat_fdr, nrows, ncols)
+    else:
+        downstream = int(np.searchsorted(workspace.paths[0], stream_info[0, 1]))
 
     if stream_pixels.size == 0:
         return np.empty(0, np.int32), np.empty(0, np.int32), np.empty(0, np.float32), None
@@ -882,15 +913,23 @@ def _touched_edges(local: np.ndarray, wr: int, wc: int,
 
 
 @njit(cache=True, nogil=True)
+def _segment_row(stream_id: int, stream_info: np.ndarray) -> int:
+    """The first row of ``stream_info`` with ``stream_id``, stopping there: comparing all 18,000 of a tile, a few times
+    for each of them, took a fifth of its library's time."""
+    for row in range(len(stream_info)):
+        if stream_info[row, 3] == stream_id:
+            return row
+
+    raise ValueError("stream_id not found in stream_info.")
+
+
+@njit(cache=True, nogil=True)
 def _segment_pixels(stream_id: int, stream_info: np.ndarray, fdr: np.ndarray,
                     nrows: int, ncols: int) -> np.ndarray:
     """Return stream pixels for a segment id, walking the FDR downstream."""
-    mask = stream_info[:, 3] == stream_id
-    if not np.any(mask):
-        raise ValueError("stream_id not found in stream_info.")
-
-    start = stream_info[mask, 0][0]
-    length = stream_info[mask, 2][0]
+    row = _segment_row(stream_id, stream_info)
+    start = stream_info[row, 0]
+    length = stream_info[row, 2]
 
     pixels = np.empty(max(length, 0), dtype=np.int64)
     if length <= 0:
@@ -1063,7 +1102,7 @@ def _downstream_exclusion(stream_id: int, stream_info: np.ndarray, fdr: np.ndarr
     remembered at doubling intervals, so that no set of the walked pixels is
     kept.
     """
-    end_pixel = stream_info[stream_info[:, 3] == stream_id, 1][0]
+    end_pixel = stream_info[_segment_row(stream_id, stream_info), 1]
 
     excluded = np.empty(256, dtype=np.int64)
     n = 0
@@ -1096,6 +1135,48 @@ def _downstream_exclusion(stream_id: int, stream_info: np.ndarray, fdr: np.ndarr
         current = nxt
 
 
+
+
+def _downstream_paths(ends: np.ndarray, flow_direction: np.ndarray, keys: np.ndarray, starts: np.ndarray,
+                      cells: np.ndarray) -> tuple[np.ndarray, ...]:
+    """The D8 paths below the segments' ``ends``, for a ``Workspace`` to mark each segment's TD(R) from.  Most of a
+    tile's segments drain down the same few rivers: walked in the raster for each, and the channel cells of each pixel
+    looked up (``keys``, ``starts``, ``cells``, see ``_channel_lookup``), they took half of a build's time.
+
+    The paths' pixels, ascending; their ids in the raster with its halo; the place among them of the pixel each drains
+    into, or -1; the bounds of each's channel cells; and those cells, as ids of the raster with its halo.
+    """
+    nrows, ncols = flow_direction.shape
+    pixels, below = _paths_below(ends, np.ascontiguousarray(flow_direction, dtype=np.uint8).ravel(), nrows, ncols)
+    first = np.zeros(pixels.size, dtype=np.int64)
+    last = np.zeros(pixels.size, dtype=np.int64)
+    if keys.size:
+        at = np.minimum(np.searchsorted(keys, pixels), keys.size - 1)
+        found = keys[at] == pixels
+        first[found], last[found] = starts[at[found]], starts[at[found] + 1]
+
+    return (pixels, _to_local(pixels, ncols, 0, 0, ncols + 2), below, first, last,
+            _to_local(cells, ncols, 0, 0, ncols + 2))
+
+
+@njit(cache=True, nogil=True)
+def _paths_below(ends: np.ndarray, fdr: np.ndarray, nrows: int, ncols: int) -> tuple[np.ndarray, np.ndarray]:
+    """The pixels of ``ends`` and below them, ascending, and the place among them of the one each drains into (-1 for
+    none)."""
+    on_path = np.zeros(fdr.size, dtype=np.bool_)
+    for end in ends:
+        pixel = end
+        while pixel != -1 and not on_path[pixel]:
+            on_path[pixel] = True
+            pixel = _next_downstream(pixel, fdr, nrows, ncols)
+
+    pixels = np.flatnonzero(on_path)
+    below = np.empty(pixels.size, dtype=np.int64)
+    for i in range(pixels.size):
+        pixel = _next_downstream(pixels[i], fdr, nrows, ncols)
+        below[i] = -1 if pixel == -1 else np.searchsorted(pixels, pixel)
+
+    return pixels, below
 
 
 def _widen_downstream(downstream: np.ndarray, channel: tuple[np.ndarray, np.ndarray, np.ndarray]) -> np.ndarray:

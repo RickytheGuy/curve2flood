@@ -45,6 +45,7 @@ metadata (``library_metadata``), so a flood map needs no DEM to place them.
 from .library_writer import library_metadata
 from .mapping import (
     FloodDepths,
+    hollow_water,
     library_sources,
     make_fldpln_flood_map,
     segment_depths,
@@ -52,7 +53,7 @@ from .mapping import (
     simulation_segment_depths,
 )
 
-__all__ = ["FloodDepths", "build_fldpln_library", "library_metadata", "library_sources", "make_fldpln_flood_map",
+__all__ = ["FloodDepths", "build_fldpln_library", "hollow_water", "library_metadata", "library_sources", "make_fldpln_flood_map",
            "segment_depths", "simulation_flood_bits", "simulation_segment_depths"]
 
 

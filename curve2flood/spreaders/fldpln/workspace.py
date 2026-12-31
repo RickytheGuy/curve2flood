@@ -20,23 +20,31 @@ class Workspace:
     ``fil`` and ``fdr`` are the filled DEM and flow directions with the halo
     (``_crop`` of the whole raster), flattened, and ``inflow`` and
     ``has_data`` their ``_neighbour_bits``; ``channel`` is
-    ``_channel_lookup``'s, empty without a water mask.  The threads share
-    them.
+    ``_channel_lookup``'s, empty without a water mask.  ``paths``, if given,
+    are ``_downstream_paths``.  The threads share them.
     """
 
     def __init__(self, fil: np.ndarray, fdr: np.ndarray, inflow: np.ndarray, has_data: np.ndarray,
-                 channel: tuple[np.ndarray, np.ndarray, np.ndarray]):
+                 channel: tuple[np.ndarray, np.ndarray, np.ndarray], paths: tuple[np.ndarray, ...] | None = None):
         self.fil, self.fdr, self.inflow, self.has_data, self.channel = fil, fdr, inflow, has_data, channel
+        self.paths = paths
         self.excluded = np.zeros(fil.size, dtype=np.bool_)
         self.arrays = _iterative_arrays(fil.size)
         self.counters = np.zeros(2, dtype=np.int64)
         self.solved = 0
 
-    def solve(self, sources: np.ndarray, downstream: np.ndarray, dh: float, fldmn: float, fldmx: float,
+    def _mark(self, downstream: np.ndarray | int, ncols: int, value: bool):
+        """Set ``excluded`` at TD(R) (see ``solve``)."""
+        if self.paths is None:
+            _mark_downstream(self.excluded, downstream, *self.channel, ncols, value)
+        else:
+            _mark_path(self.excluded, downstream, *self.paths[1:], value)
+
+    def solve(self, sources: np.ndarray, downstream: np.ndarray | int, dh: float, fldmn: float, fldmx: float,
               iterative_spill: bool, global_max_wse: float, bg: float, spill_decay: float, ncols: int):
         """``_solve_iterative`` of the raster (``ncols`` wide), with ``sources`` as ids of the raster with its halo
-        and ``downstream`` (TD(R)'s stream pixels, which the channel widens) as its own; the cells and sources
-        come out as the raster's own ids."""
+        and ``downstream`` (TD(R)'s stream pixels, which the channel widens) as its own, or with ``paths`` the place
+        of the segment's end among theirs; the cells and sources come out as the raster's own ids."""
         if self.solved == _RENEW_EVERY or self.counters.max() > 2 ** 30:
             # Each solve leaves the arrays as it found them, but for the generation stamps, which are only ever
             # compared with the current one: new arrays, with the stamps started again from 0, solve the same, and
@@ -49,13 +57,35 @@ class Workspace:
             self.solved = 0
             
         self.solved += 1
-        _mark_downstream(self.excluded, downstream, *self.channel, ncols, True)
+        self._mark(downstream, ncols, True)
         try:
             return _solve_iterative_reusing(self.fil, self.fdr, self.inflow, self.has_data, ncols + 2, sources,
                                             self.excluded, dh, fldmn, fldmx, iterative_spill, global_max_wse, bg,
                                             spill_decay, self.arrays, self.counters, 1, ncols)
         finally:
-            _mark_downstream(self.excluded, downstream, *self.channel, ncols, False)
+            self._mark(downstream, ncols, False)
+
+
+@njit(cache=True, nogil=True)
+def _mark_path(excluded: np.ndarray, end: int, pixels: np.ndarray, below: np.ndarray, first: np.ndarray,
+               last: np.ndarray, cells: np.ndarray, value: bool):
+    """Set ``excluded`` to ``value`` at the pixels below the ``end``-th of ``_downstream_paths``' (whose arrays the
+    rest are) and at their channel cells: what ``_mark_downstream`` sets for ``_downstream_exclusion``'s pixels."""
+    at = seen = below[end]
+    steps, remember = 0, 64
+    while at != -1 and at != end:
+        excluded[pixels[at]] = value
+        for i in range(first[at], last[at]):
+            excluded[cells[i]] = value
+
+        at = below[at]
+        if at == seen:  # the flow directions run in a loop: all of it is marked
+            return
+
+        steps += 1
+        if steps == remember:
+            seen = at
+            remember *= 2
 
 
 @njit(cache=True, nogil=True)

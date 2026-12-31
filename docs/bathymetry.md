@@ -6,6 +6,10 @@ its bed elevations to a raster (`BATHY_Out_File`; see ARC's
 into the DEM and writes the result to `FSOutBATHY`, a DEM that later ARC and Curve2Flood runs can use. Give both keys
 to turn this on.
 
+An `FSOutBATHY` that ends in `.vrt` is a small text file instead of a second DEM. GDAL and QGIS read it as the same
+raster, by laying ARC's bathymetry over the DEM, so keep both files with it. Where ARC's bed is above the DEM somewhere,
+the cells burned are written beside it, to `<name>_changes.tif`, and that file is laid over the DEM instead.
+
 ![A cross section of a river: the DEM runs flat across the water surface, and FSOutBATHY follows ARC's channel bed below it.](figures/bathymetry.svg)
 
 ## The steps

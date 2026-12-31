@@ -8,7 +8,7 @@ surface elevation (WSE), velocity and an optional topobathymetric DEM.
 import math
 import os
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # third-party imports
 import numpy as np
@@ -54,6 +54,7 @@ from curve2flood.rating_curves import (
 )
 from curve2flood.spreaders.fldpln import (
     FloodDepths,
+    hollow_water,
     library_metadata,
     library_sources,
     make_fldpln_flood_map,
@@ -275,7 +276,8 @@ def _make_fldpln_flood_map(
     vdt_df = calculate_interpolated_vdt(
         config.print_vdt_database,
         COMID_Unique_Flow,
-        config.tw_multfact
+        config.tw_multfact,
+        drop_outliers=False
     )
     if S_Rast is not None:
         S_Rast[vdt_df['Row'].to_numpy(), vdt_df['Col'].to_numpy()] = vdt_df['Slope'].to_numpy()
@@ -290,6 +292,8 @@ def _make_fldpln_flood_map(
         fill_below_dem=fill_below_dem,
         min_depth=config.fldpln_min_flood_depth,
         sources=sources,
+        fill_days=config.fldpln_fill_days,
+        flows=COMID_Unique_Flow,
     )
 
     # 1 where the depth is above 0, else 0: the comparison's bools are those bytes
@@ -636,13 +640,24 @@ class _FldplnInputs:
     """What the FLDPLN mapper reads besides the VDT and the flows, the same for every flow event of every run that
     shares them (see ``_Shared``): the flow directions, the stream table, the library (its path, or a LazyFrame of a
     CSV library), its stream pixels and fills, ``fill_below_dem`` (see ``library_sources``) and the flood events
-    queued on it (``FloodDepths``)."""
+    queued on it (``FloodDepths``).  ``hollows`` are what keeps the water in its hollows to each ``FLDPLN_Fill_Days``
+    asked of it (see ``water``)."""
     flow_dir: np.ndarray
     stream_info: pl.DataFrame
     library: str | pl.LazyFrame
     sources: object
     fill_below_dem: np.ndarray | None
     depths: FloodDepths
+    hollows: dict = field(default_factory=dict)
+
+    def water(self, config: Config, dof: np.ndarray | None, flows: dict):
+        """A flow event's water in the library's hollows, as ``config`` limits it (``HollowWater.event``): ``dof`` its
+        segments' depths and ``flows`` its reaches' flows.  None when they all fill."""
+        days = config.fldpln_fill_days
+        if days not in self.hollows:
+            self.hollows[days] = hollow_water(self.library, self.sources, days)
+        hollows = self.hollows[days]
+        return None if hollows is None else hollows.event(dof, flows)
 
     @classmethod
     def read(cls, config: Config, nrows: int, ncols: int, with_wse: bool) -> "_FldplnInputs":
@@ -869,7 +884,7 @@ def _fldpln_simulation_depths(config: Config, vdt: pl.DataFrame, simulations: Si
     ``_fldpln_event_depths`` gives a flow event's.  The stream cells' slopes are written into ``S_Rast`` (and their
     valley slopes into ``V_Rast``) when given."""
     vdt_simulations = simulate_vdt(vdt, simulations.reach_ids, simulations.flows, config.tw_multfact,
-                                   with_top_width=False)
+                                   with_top_width=False, drop_outliers=False)
     _write_vdt_slopes(vdt, vdt_simulations, S_Rast, V_Rast)
     return simulation_segment_depths(vdt_simulations, vdt, fldpln.flow_dir, fldpln.stream_info, fldpln.sources)
 
@@ -882,7 +897,8 @@ def _fldpln_event_depths(config: Config, vdt: pl.DataFrame, COMID_Unique_Flow, S
     vdt_df = calculate_interpolated_vdt(
         vdt,
         COMID_Unique_Flow,
-        config.tw_multfact
+        config.tw_multfact,
+        drop_outliers=False
     )
     if S_Rast is not None:
         S_Rast[vdt_df['Row'].to_numpy(), vdt_df['Col'].to_numpy()] = vdt_df['Slope'].to_numpy()
@@ -899,7 +915,7 @@ def _queue_fldpln_event(config: Config, vdt: pl.DataFrame, COMID_Unique_Flow, S_
     given, the stream cells' slopes are written into it, and their valley slopes into ``V_Rast``.  Returns the
     event's number on ``fldpln.depths``."""
     dof = _fldpln_event_depths(config, vdt, COMID_Unique_Flow, S_Rast, V_Rast, fldpln)
-    return fldpln.depths.add(dof, config.fldpln_min_flood_depth)
+    return fldpln.depths.add(dof, config.fldpln_min_flood_depth, fldpln.water(config, dof, COMID_Unique_Flow))
 
 
 def _fldpln_event_maps(config: Config, fldpln: _FldplnInputs, event: int):
@@ -1072,7 +1088,8 @@ def _spread_flood_steps(
         if fldpln is not None:
             bits, Depth_Max = simulation_flood_bits(
                 fldpln.library, fldpln.sources, events, (nrows, ncols), config.fldpln_min_flood_depth,
-                bool(config.outdep or config.outwse or config.outvel))
+                bool(config.outdep or config.outwse or config.outvel),
+                [fldpln.water(config, dof, event_flows(s)) for s, dof in enumerate(events)])
             Slope_Max = None
         else:
             reaches, W = _kernel_simulation_inputs(config, simulations, vdt, E, RR, CC, ncols, dx, dy, COMID_Unique,

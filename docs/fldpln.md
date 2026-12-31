@@ -180,7 +180,22 @@ For each flow event:
     DEM: the fill is then negative. The library was routed across the filled surface, through the raised cell, so the
     water covers it wherever it reaches that surface: such a fill counts as 0, and the depth and the water surface
     (`OutWSE`) are measured from the filled DEM.
-5. **Flood.** A cell floods where its depth is at least `FLDPLN_Min_Flood_Depth` (1 cm by default) and above 0.
+5. **Hollows.** Step 4 fills a hollow of the DEM to its rim as soon as any water reaches it, however little the river
+    carries. So a hollow takes no more water than `FLDPLN_Fill_Days` (10 by default) of the flow of the largest river
+    whose water reaches it. One that needs longer to fill has that much water in its lowest ground, level, and is dry
+    above. What the river would flood only through it, once full, stays dry too: the slopes above it and the hollows
+    beyond. A river that runs down into the hollow still floods its own banks on the way, and keeps its own depth
+    in the hollow.
+
+    A hollow is the cells the filling raised to one level, each beside another, and its volume that of the water over
+    its land up to the rim, without the streams and the `water_mask`. The library keeps those of 100,000 m³ or more in
+    its footer (`curve2flood:fldpln_hollows`); smaller ones always fill. A CSV library, and one an older
+    curve2flood built, keep none, and every hollow fills: build the library again to limit them. 0 turns the
+    limit off.
+
+    Only rivers count, at their flow in the event. A swamp or lake that rain and groundwater keep wet can be mapped
+    dry, and so can one that a flood of many weeks fills: raise `FLDPLN_Fill_Days` for those.
+6. **Flood.** A cell floods where its depth is at least `FLDPLN_Min_Flood_Depth` (1 cm by default) and above 0.
 
 ## Speed and memory
 

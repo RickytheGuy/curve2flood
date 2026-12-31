@@ -1,6 +1,10 @@
 """Reading rasters with GDAL, and the threads it compresses and decompresses them with."""
 import contextlib
+import hashlib
+import os
 from dataclasses import dataclass
+from pathlib import Path
+from xml.sax.saxutils import escape
 
 import numpy as np
 from osgeo import gdal
@@ -69,6 +73,39 @@ def _read_rows(band: gdal.Band, r0: int, n: int, ncols: int) -> np.ndarray:
     rows = band.ReadAsArray(0, r0, ncols, n).astype(np.float32, copy=False)
     band.FlushCache()
     return rows
+
+def write_overlay(path: str | Path, base: str | Path, layer: str | Path, data_type: int, layer_nodata: float) -> None:
+    """Write a VRT that reads as ``layer`` over ``base``: band 1 of ``layer`` where it isn't ``layer_nodata``, and
+    of ``base`` elsewhere, without a copy of either.
+
+    The three share a grid.  Both files are named relative to the VRT's folder, so the folders can be moved together.
+    The VRT holds the layer's SHA-1, so that it differs whenever what it reads as does.
+    """
+    path = os.path.abspath(path)
+    grid = Grid.of(str(base))
+    digest = hashlib.sha1(Path(layer).read_bytes()).hexdigest()
+    whole = f'xOff="0" yOff="0" xSize="{grid.ncols}" ySize="{grid.nrows}"'
+
+    def source(kind: str, file: str, nodata: str = "") -> str:
+        try:
+            relative, name = 1, Path(os.path.relpath(file, os.path.dirname(path))).as_posix()
+        except ValueError:  # on another drive, on Windows
+            relative, name = 0, os.path.abspath(file)
+        return (f'    <{kind}>\n      <SourceFilename relativeToVRT="{relative}">{escape(name)}</SourceFilename>\n'
+                f'      <SourceBand>1</SourceBand>\n      <SrcRect {whole}/>\n      <DstRect {whole}/>\n{nodata}'
+                f'    </{kind}>\n')
+
+    xml = (f'<VRTDataset rasterXSize="{grid.ncols}" rasterYSize="{grid.nrows}">\n'
+           f'  <SRS>{escape(grid.projection)}</SRS>\n'
+           f'  <GeoTransform>{", ".join(map(repr, grid.geotransform))}</GeoTransform>\n'
+           f'  <Metadata>\n    <MDI key="LAYER_SHA1">{digest}</MDI>\n  </Metadata>\n'
+           f'  <VRTRasterBand dataType="{gdal.GetDataTypeName(data_type)}" band="1">\n'
+           + source("SimpleSource", base)
+           + source("ComplexSource", layer, f"      <NODATA>{layer_nodata:.17g}</NODATA>\n")
+           + "  </VRTRasterBand>\n</VRTDataset>\n")
+    Path(path).unlink(missing_ok=True)  # not written into: it may be a hard link
+    Path(path).write_text(xml, encoding="utf-8")
+
 
 def _check_shape(array: np.ndarray, shape: tuple, name: str):
     """Raise a ValueError if a raster's shape differs from the DEM's."""

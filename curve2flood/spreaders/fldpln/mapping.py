@@ -10,9 +10,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from numba import njit, prange
 
+from curve2flood._log import LOG
 from curve2flood._memory import sparse_zeros
 
 from . import library_writer
+from .hollows import EventWater, HollowWater, library_hollows
 from .solvers import _next_downstream
 
 if TYPE_CHECKING:
@@ -206,6 +208,39 @@ def _deepest_heads(best: np.ndarray, key: np.ndarray, fpp: np.ndarray, dtf: np.n
                 best[p, e] = head
 
 
+@njit(cache=True, nogil=True)
+def _deepest_heads_through(best: np.ndarray, key: np.ndarray, fpp: np.ndarray, dtf: np.ndarray, scale: float,
+                           dof: np.ndarray, code: np.ndarray, first_row: np.ndarray, hollow: np.ndarray,
+                           limit: np.ndarray):
+    """``_deepest_heads``, but for the library rows whose water has come through a hollow that isn't full in the event
+    (``HollowWater.limits``)."""
+    zero = np.float32(0.0)
+    keys, events = dof.shape
+    row_of = np.full(hollow.max() + 1, -1, np.int64)  # the hollows' rows of the segment ``current``
+    current = -1
+    for i in range(key.size):
+        k = key[i]
+        if k < 0 or k >= keys:
+            continue
+
+        drop = np.float32(dtf[i] / scale)
+        p = fpp[i]
+        row = -1
+        if code[p] != 0:
+            if k != current:
+                if current >= 0:
+                    row_of[hollow[first_row[current]:first_row[current + 1]]] = -1
+                for j in range(first_row[k], first_row[k + 1]):
+                    row_of[hollow[j]] = j
+                current = k
+            row = row_of[code[p] >> 2] if code[p] >> 2 < row_of.size else -1
+
+        for e in range(events):
+            head = dof[k, e] - drop
+            if head > zero and head > best[p, e] and (row < 0 or drop <= limit[row, code[p] & 3, e]):
+                best[p, e] = head
+
+
 def _add_fill(best: np.ndarray, sources: LibrarySources):
     """Add to the heads in ``best`` (``_deepest_heads``; -inf where none) their cell's fill where it is above 0: the
     depth over the DEM.  A NaN fill makes the depth NaN.  Each cell's fill is the same in every row, and float32
@@ -215,23 +250,33 @@ def _add_fill(best: np.ndarray, sources: LibrarySources):
     best[sources.fill_cells[reached]] = heads[reached] + sources.fill_values[reached]
 
 
-def _flood_depths(fldpln_library: pl.LazyFrame | str | os.PathLike, key: str, dof: np.ndarray, best: np.ndarray):
+def _flood_depths(fldpln_library: pl.LazyFrame | str | os.PathLike, key: str, dof: np.ndarray, best: np.ndarray,
+                  waters: list[EventWater | None] | None = None):
     """Each cell's deepest head (``_deepest_heads``) in each event, into ``best`` (cells by events, -inf where none),
-    from one pass of the library: ``dof`` has a row for each key, a column for each event.
+    from one pass of the library: ``dof`` has a row for each key, a column for each event.  ``waters``, if given, is
+    each event's water in the hollows, or None for one whose hollows all fill; ``EventWater.settle`` has still to
+    lower the water in the others.
 
     The library is read a part at a time and only each cell's deepest water
     so far kept: joined whole, the library and its join were several times
     the size of every raster in the run.
     """
     best.fill(-np.inf)
+    limited = [water for water in waters or [] if water is not None]
+    limits = limited[0].of.limits(waters, best.shape[0], dof.shape[0]) if limited else None
     for part in _library_parts(fldpln_library, [key, 'FPP', 'DTF']):
         dtf = part['DTF']
-        _deepest_heads(best, part[key], part['FPP'], dtf, _scale(dtf), dof)
+        if limits is None:
+            _deepest_heads(best, part[key], part['FPP'], dtf, _scale(dtf), dof)
+        else:
+            _deepest_heads_through(best, part[key], part['FPP'], dtf, _scale(dtf), dof, *limits)
 
 
-def _finish_depth(depth: np.ndarray, sources: LibrarySources, min_depth: float):
-    """One event's heads (a column of ``_flood_depths``, contiguous) made its depths, in place: the fill added
-    (``_add_fill``), and NaN where the depth isn't above 0 and at least ``min_depth`` (a NaN depth is NaN already)."""
+def _finish_depth(depth: np.ndarray, sources: LibrarySources, min_depth: float, water: EventWater | None = None):
+    """One event's heads (a column of ``_flood_depths``, contiguous) made its depths, in place: lowered in the hollows
+    ``water`` doesn't fill (``EventWater.settle``), the fill added (``_add_fill``), and NaN where the depth isn't above 0 and at least ``min_depth`` (a NaN depth is NaN already)."""
+    if water is not None:
+        water.settle(depth)
     _add_fill(depth, sources)
     min_depth = np.float32(min_depth)
     if min_depth > 0:
@@ -259,15 +304,18 @@ class FloodDepths:
         self.library, self.sources, self.shape = fldpln_library, sources, shape
         self._dofs: list[np.ndarray | None] = []  # None once taken
         self._min_depths: list[float] = []
+        self._waters: list[EventWater | None] = []
         self._first = 0                             # The mapped block's first event
         self._best = np.empty((0, 0), np.float32)   # Its heads, cells by events
         self._left = 0                              # Its events not taken yet
 
-    def add(self, dof: np.ndarray | None, min_depth: float = 0.0) -> int:
+    def add(self, dof: np.ndarray | None, min_depth: float = 0.0, water: EventWater | None = None) -> int:
         """Queue an event: ``dof``, float32 by key, NaN for a key without a depth, or None when no segment has one
-        (``segment_depths``).  Returns its number, for ``take``."""
+        (``segment_depths``), and its ``water`` in the library's hollows (``HollowWater.event``), or None to fill
+        them all.  Returns its number, for ``take``."""
         self._dofs.append(np.empty(0, np.float32) if dof is None else dof)
         self._min_depths.append(min_depth)
+        self._waters.append(water)
         return len(self._dofs) - 1
 
     def take(self, event: int) -> np.ndarray:
@@ -288,7 +336,8 @@ class FloodDepths:
         self._left -= 1
         if self._left == 0:
             self._best = np.empty((0, 0), np.float32)
-        _finish_depth(depth, self.sources, self._min_depths[event])
+        _finish_depth(depth, self.sources, self._min_depths[event], self._waters[event])
+        self._waters[event] = None
         return depth.reshape(self.shape)
 
     def _map_from(self, event: int):
@@ -304,13 +353,14 @@ class FloodDepths:
         # Cells by events, laid out events first: each event's heads are contiguous, so ``take`` copies them out in one
         # run rather than a cell at a time across the block, at no cost in memory
         best = np.empty((len(dofs), cells), np.float32).T
-        _flood_depths(self.library, self.sources.key, dof, best)
+        _flood_depths(self.library, self.sources.key, dof, best, self._waters[event:last])
         self._first, self._best, self._left = event, best, sum(d is not None for d in dofs)
 
 
 def simulation_flood_bits(fldpln_library: pl.LazyFrame | str | os.PathLike, sources: LibrarySources,
                           dofs: list[np.ndarray | None], shape: tuple[int, int], min_depth: float = 0.0,
-                          with_depth: bool = False) -> tuple[np.ndarray, np.ndarray | None]:
+                          with_depth: bool = False, waters: list[EventWater | None] | None = None
+                          ) -> tuple[np.ndarray, np.ndarray | None]:
     """Where each of several simulations of a flow event floods on a library, from one pass of it, without a depth
     raster of any of them: the flood ``FloodDepths`` maps of each (``depth > 0``), to the last bit.
 
@@ -327,13 +377,18 @@ def simulation_flood_bits(fldpln_library: pl.LazyFrame | str | os.PathLike, sour
     bit ``s % 64`` set where simulation ``s`` floods; with ``with_depth``,
     ``depth`` the largest depth over the simulations (float32, NaN where none
     floods), which is the depth of the deepest simulation of each key (else
-    None).
+    None).  ``waters`` is each simulation's water in the library's hollows, as
+    ``FloodDepths`` takes it: when one doesn't fill them all, the simulations'
+    depth rasters are mapped after all, a few at a time.
     """
     nrows, ncols = shape
     cells = nrows * ncols
     n = len(dofs)
     words = (n + 63) // 64
     bits = sparse_zeros((nrows, ncols, words), np.uint64)
+    if any(water is not None for water in waters or []):
+        return bits, _bits_of_depths(fldpln_library, sources, dofs, shape, min_depth, waters, bits, with_depth)
+
     depth = np.full(cells, -np.inf, dtype=np.float32) if with_depth else np.empty(0, dtype=np.float32)
     size = max((d.size for d in dofs if d is not None), default=0)
     if size:
@@ -363,6 +418,23 @@ def simulation_flood_bits(fldpln_library: pl.LazyFrame | str | os.PathLike, sour
     
     _finish_depth(depth, sources, min_depth)
     return bits, depth.reshape(shape)
+
+
+def _bits_of_depths(fldpln_library: pl.LazyFrame | str | os.PathLike, sources: LibrarySources,
+                    dofs: list[np.ndarray | None], shape: tuple[int, int], min_depth: float,
+                    waters: list[EventWater | None], bits: np.ndarray, with_depth: bool) -> np.ndarray | None:
+    """``simulation_flood_bits`` from each simulation's depth raster (``FloodDepths``): sets ``bits`` and returns the
+    largest depth, or None unless ``with_depth``."""
+    depths = FloodDepths(fldpln_library, sources, shape)
+    for dof, water in zip(dofs, waters):
+        depths.add(dof, min_depth, water)
+    deepest = np.full(shape, np.nan, np.float32) if with_depth else None
+    for s in range(len(dofs)):
+        depth = depths.take(s)
+        bits[:, :, s // 64] |= (depth > 0).astype(np.uint64) << np.uint64(s % 64)
+        if with_depth:
+            np.fmax(deepest, depth, out=deepest)
+    return deepest
 
 
 def _least_heads(cells: int, sources: LibrarySources, min_depth: float) -> tuple[np.ndarray, np.ndarray]:
@@ -476,7 +548,9 @@ def make_fldpln_flood_map(
         stream_info_df: pl.DataFrame | pd.DataFrame,
         fill_below_dem: np.ndarray | None = None,
         min_depth: float = 0.0,
-        sources: LibrarySources | None = None) -> np.ndarray:
+        sources: LibrarySources | None = None,
+        fill_days: float = 0.0,
+        flows: dict | None = None) -> np.ndarray:
     """Flood depth raster for one event, from VDT stages and a floodplain library.
 
     1. Along each reach (its pixels in ``stream_info_df``, walked down the
@@ -511,6 +585,9 @@ def make_fldpln_flood_map(
        Water that only just tops a low rise beside a stream on a slope runs
        down everything below it in a film: the library's DTF to all of it is
        that of the rise, so each cell gets the same few millimetres.
+    5. With ``fill_days`` above 0, a hollow of the DEM takes no more water
+       than its largest river brings in so many days at ``flows``, its flow in
+       this event by reach id (m3/s): see ``hollows``.
 
     Returns the depth where the cell floods, NaN elsewhere, on ``fdr``'s grid;
     no DEM is needed.  ``vdt_df`` needs ``COMID``, ``Row``, ``Col``, ``Elev``
@@ -538,10 +615,28 @@ def make_fldpln_flood_map(
     if dof is None:
         return depth_array
 
+    hollows = hollow_water(fldpln_library, sources, fill_days)
+    water = None if hollows is None else hollows.event(dof, flows or {})
     # The heads, in depth_array itself
-    _flood_depths(fldpln_library, sources.key, dof.reshape(-1, 1), depth_array.reshape(-1, 1))
-    _finish_depth(depth_array.reshape(-1), sources, min_depth)
+    _flood_depths(fldpln_library, sources.key, dof.reshape(-1, 1), depth_array.reshape(-1, 1), [water])
+    _finish_depth(depth_array.reshape(-1), sources, min_depth, water)
     return depth_array
+
+
+def hollow_water(fldpln_library: pl.LazyFrame | str | os.PathLike, sources: LibrarySources, fill_days: float
+                 ) -> HollowWater | None:
+    """What keeps the water in the library's hollows to ``fill_days`` of their rivers' flow, or None for no limit: with
+    ``fill_days`` 0, or a library that doesn't keep its hollows (``library_hollows``), which is logged."""
+    if not fill_days > 0:
+        return None
+
+    hollows = None if isinstance(fldpln_library, pl.LazyFrame) else library_hollows(fldpln_library)
+    if hollows is None:
+        LOG.info("The FLDPLN library doesn't keep its hollows (a CSV library, or an older curve2flood's): each fills to "
+                 "its rim, however little water reaches it. Build it again for FLDPLN_Fill_Days to limit them.")
+        return None
+
+    return HollowWater(hollows, sources.fill_cells, sources.fill_values, fill_days)
 
 
 def segment_depths(vdt_df: pl.DataFrame, fdr: np.ndarray, stream_info_df: pl.DataFrame | pd.DataFrame,

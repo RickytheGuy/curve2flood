@@ -538,7 +538,7 @@ def test_flood_depths_map_events_together_as_each_alone(tmp_path, monkeypatch):
 
     passes = []
     flood_depths = fldpln_mapping._flood_depths
-    monkeypatch.setattr(fldpln_mapping, "_flood_depths", lambda library, key, dof, best: (
+    monkeypatch.setattr(fldpln_mapping, "_flood_depths", lambda library, key, dof, best, waters=None: (
         passes.append(dof.shape[1]), flood_depths(library, key, dof, best)))
     monkeypatch.setattr(fldpln_mapping, "_PASS_BYTES", 2 * 30 * 4)  # Two events
     # In order: events 0 and 1 in a pass, 2 and 3 in the next, and 4 alone

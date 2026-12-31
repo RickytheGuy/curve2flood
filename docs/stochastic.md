@@ -79,7 +79,8 @@ together:
   is at least the cell's DTF plus the least water that floods it (`FLDPLN_Min_Flood_Depth`, minus the cell's fill):
   with each segment's simulations sorted by depth. The
   largest depth over the simulations is that of each segment's deepest simulation, so it takes no more than one
-  event's.
+  event's. When a hollow doesn't fill in some simulation (`FLDPLN_Fill_Days`), the simulations' depth rasters are
+  mapped instead, as many at a time as fit in 1 GB, which takes longer.
 - **Patches.** Every simulation's patches touching a stream cell are traced at once, from the stream cells, a cell's
   bits together, touching only the cells reached.
 

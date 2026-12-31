@@ -909,6 +909,51 @@ def test_the_bathymetry_is_burned_in_as_arc_wrote_it_whatever_the_water_mask(tmp
     assert burned.tolist() == expected.tolist()
 
 
+@pytest.mark.parametrize("use_banks", [False, True])
+@pytest.mark.parametrize("highest", [98.0, 103.0])  # 103 m: a bed above the DEM
+@pytest.mark.parametrize("nodata", [None, np.nan, -9999.0])
+def test_a_vrt_reads_as_the_burned_dem_without_a_copy_of_it(tmp_path, use_banks, highest, nodata):
+    dem = np.random.default_rng(1).uniform(99, 101, (300, 40)).astype(np.float32)
+    dem[0, 0] = -9999.0
+    bathy = np.full(dem.shape, np.float32(np.nan if nodata is None else nodata))
+    bathy[250:260, 5:30] = 97.25
+    bathy[255, 7] = np.nan
+    bathy[256, 8] = highest
+    folders = [tmp_path / name for name in ("dems", "bathymetry & more")]
+    for folder in folders:
+        folder.mkdir()
+    _write(folders[0] / "dem.tif", dem, gdal.GDT_Float32)
+    _write(folders[1] / "arc.tif", bathy, gdal.GDT_Float32)
+    if nodata is not None:
+        ds = gdal.Open(str(folders[1] / "arc.tif"), gdal.GA_Update)
+        ds.GetRasterBand(1).SetNoDataValue(nodata)
+        ds = None
+    inputs = {"DEM_File": folders[0] / "dem.tif", "BATHY_Out_File": folders[1] / "arc.tif", "Bathy_Use_Banks": use_banks}
+    for name in ("full.tif", "laid.vrt"):
+        Curve2Flood_MainFunction(args={**inputs, "FSOutBATHY": folders[1] / name}, quiet=True)
+    # Its files are found from its own folder
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    for folder in folders:
+        folder.rename(moved / folder.name)
+    full, laid = (gdal.Open(str(moved / folders[1].name / name)) for name in ("full.tif", "laid.vrt"))
+    assert np.array_equal(laid.ReadAsArray(), full.ReadAsArray(), equal_nan=True)
+    assert (laid.GetGeoTransform(), laid.GetProjection()) == (full.GetGeoTransform(), full.GetProjection())
+    own_file = (moved / folders[1].name / "laid_changes.tif").exists()
+    assert own_file == (highest == 103.0 and not use_banks or nodata == -9999.0)  # it has NaN too, which isn't its nodata
+
+
+def test_a_vrt_of_the_burned_dem_differs_when_the_bathymetry_does(tmp_path):
+    _write(tmp_path / "dem.tif", np.full((5, 6), 100.0, np.float32), gdal.GDT_Float32)
+    texts = []
+    for bed in (97.0, 96.0, 97.0):
+        _write(tmp_path / "arc.tif", np.full((5, 6), bed, np.float32), gdal.GDT_Float32)
+        Curve2Flood_MainFunction(args={"DEM_File": tmp_path / "dem.tif", "BATHY_Out_File": tmp_path / "arc.tif",
+                                       "FSOutBATHY": tmp_path / "burned.vrt"}, quiet=True)
+        texts.append((tmp_path / "burned.vrt").read_text())
+    assert texts[0] == texts[2] != texts[1]
+
+
 def test_the_water_surface_is_the_depth_over_the_dem():
     depth = np.array([[1.0, 0.0, np.nan], [2.0, 0.5, 1.0]], dtype=np.float32)
     dem = np.array([[10.0, 10.0, 10.0], [12.0, -9999.0, 11.0]], dtype=np.float32)
@@ -1011,7 +1056,7 @@ def test_a_batch_maps_each_run_as_it_maps_alone_reading_the_library_once(tmp_pat
 
     passes, reads = [], []
     flood_depths, library_sources = fldpln_mapping._flood_depths, core.library_sources
-    monkeypatch.setattr(fldpln_mapping, "_flood_depths", lambda library, key, dof, best: (
+    monkeypatch.setattr(fldpln_mapping, "_flood_depths", lambda library, key, dof, best, waters=None: (
         passes.append(dof.shape[1]), flood_depths(library, key, dof, best)))
     monkeypatch.setattr(core, "library_sources", lambda *args, **kwargs: (
         reads.append(1), library_sources(*args, **kwargs))[1])

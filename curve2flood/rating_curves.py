@@ -381,11 +381,11 @@ class VdtSimulations:
 
 
 def simulate_vdt(vdt_df: pl.DataFrame, reach_ids: np.ndarray, flows: np.ndarray, TW_MultFact: float,
-                 with_top_width: bool = True) -> VdtSimulations:
+                 with_top_width: bool = True, drop_outliers: bool = True) -> VdtSimulations:
     """``calculate_interpolated_vdt`` at the flows of each of several simulations at once: ``flows[r, s]`` is reach
     ``reach_ids[r]``'s flow in simulation ``s`` (see ``VdtSimulations``).  Each simulation's rows and values are
-    those ``calculate_interpolated_vdt`` gives at ``dict(zip(reach_ids, flows[:, s]))``, to the last bit; the top
-    widths are kept with ``with_top_width``."""
+    those ``calculate_interpolated_vdt`` gives at ``dict(zip(reach_ids, flows[:, s]))`` and ``drop_outliers``, to the
+    last bit; the top widths are kept with ``with_top_width``."""
     reach_ids = np.asarray(reach_ids, dtype=np.int64)
     by_id = np.argsort(reach_ids, kind='stable')
     comid = vdt_df['COMID'].to_numpy().astype(np.int64)
@@ -411,13 +411,14 @@ def simulate_vdt(vdt_df: pl.DataFrame, reach_ids: np.ndarray, flows: np.ndarray,
     curve_columns = (column('QBaseflow'), curves('q_'), curves('t_'), curves('wse_'), curves('v_'), column('Elev'))
     top_width, depth, wse, kept = _interpolate_simulations(flows, reach, *curve_columns, np.float32(TW_MultFact))
 
-    # Each reach's rows, and its outliers dropped: by top width, then by velocity
+    # Each reach's rows, and its outliers dropped, if asked for: by top width, then by velocity
     order = np.argsort(comid, kind='stable')
     starts = np.flatnonzero(np.r_[True, comid[order][1:] != comid[order][:-1]]) if comid.size else np.empty(0, int)
     reaches = comid[order][starts]
     starts = np.append(starts, comid.size).astype(np.int64)
-    _keep_within_percentiles(order, starts, top_width, kept)
-    _keep_within_velocity_percentiles(order, starts, kept, flows, reach, *curve_columns)
+    if drop_outliers:
+        _keep_within_percentiles(order, starts, top_width, kept)
+        _keep_within_velocity_percentiles(order, starts, kept, flows, reach, *curve_columns)
     del curve_columns
     return VdtSimulations(rows, comid, vdt_df['Row'].to_numpy()[rows].astype(np.int64),
                           vdt_df['Col'].to_numpy()[rows].astype(np.int64), top_width if with_top_width else None,
@@ -494,6 +495,7 @@ def calculate_interpolated_vdt(
         VDTDatabaseFileName: str | pl.DataFrame,
         COMID_Unique_Flow: dict,
         TW_MultFact: float,
+        drop_outliers: bool = True,
         ) -> pl.DataFrame:
     """Interpolate the VDT database (its file, or the table ``read_vdt_database`` read from it, for several flows
     to share) at each reach's flow.
@@ -501,9 +503,15 @@ def calculate_interpolated_vdt(
     Returns one row per stream cell with ``TopWidth``, ``Depth``, ``WSE`` and
     ``Velocity`` (see ``vdt_interpolate``), measured from the VDT's ``Elev``,
     the channel bed under the cell.  Within each reach, cells outside the
-    1st-99th percentile of top width or velocity are dropped.  WSE isn't
-    filtered: it falls along a reach, so its extremes are the reach's two
-    ends, and dropping them left gaps at every junction.
+    1st-99th percentile of top width or velocity are dropped, unless
+    ``drop_outliers`` is False.  WSE isn't filtered: it falls along a reach,
+    so its extremes are the reach's two ends, and dropping them left gaps at
+    every junction.
+
+    Which cells are dropped changes with the flow.  So the FLDPLN mapper
+    keeps them all: it floods each segment at the median of its cells, which
+    no outlier moves far, but a short segment that lost its cells at one flow
+    flooded nothing at it, though it did at a smaller one.
     """
     if isinstance(VDTDatabaseFileName, pl.DataFrame):
         vdt_df = VDTDatabaseFileName
@@ -548,6 +556,9 @@ def calculate_interpolated_vdt(
         pl.col('WSE').round(2),
         pl.col('Velocity').round(2),
     )
+
+    if not drop_outliers:
+        return vdt_df
 
     # Drop each reach's outliers (not by WSE: see above)
     cols = ['TopWidth', 'Velocity']

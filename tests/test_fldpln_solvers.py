@@ -970,6 +970,42 @@ def test_marking_td_r_marks_the_widened_cells_and_unmarking_clears_them():
     assert not excluded.any()
 
 
+@pytest.mark.parametrize("end_pixel", range(12))
+def test_marking_a_path_marks_what_walking_it_finds(end_pixel):
+    """Below every end of the walks above -- to an edge, a sink, back to the end or round a loop -- with the channel
+    cells of two pixels, from the paths of all the ends at once."""
+    nrows, ncols = 3, 4
+    fdr = np.array([[2, 2, 8, 0], [8, 2, 4, 128], [128, 2, 2, 64]], dtype=np.uint8)
+    channel = (np.array([2, 7]), np.array([0, 2, 3]), np.array([0, 9, 11]))
+    paths = L._downstream_paths(np.arange(12), fdr, *channel)
+    excluded = np.zeros((nrows + 2) * (ncols + 2), dtype=bool)
+    W._mark_path(excluded, int(np.searchsorted(paths[0], end_pixel)), *paths[1:], True)
+    walked = L._downstream_exclusion(5, np.array([[0, end_pixel, 1, 5]]), fdr.ravel(), nrows, ncols)
+    widened = L._widen_downstream(walked, channel)
+    assert set(np.flatnonzero(excluded)) == set(L._to_local(widened, ncols, 0, 0, ncols + 2).tolist())
+    W._mark_path(excluded, int(np.searchsorted(paths[0], end_pixel)), *paths[1:], False)
+    assert not excluded.any()
+
+
+def test_a_build_walks_the_paths_below_its_segments_once(tmp_path, monkeypatch):
+    """Not again for each segment, nor through all the segments for each one's row, and to the same library."""
+    water = _channel()[3].astype(np.uint8)
+    paths = L._downstream_paths
+    monkeypatch.setattr(L, "_downstream_paths", lambda *args: None)
+    segment_by_segment = _channel_library(tmp_path, "walked", water_mask=water)
+    monkeypatch.setattr(L, "_downstream_paths", paths)
+    monkeypatch.setattr(L, "_downstream_exclusion", lambda *args: pytest.fail("walked for a segment"))
+    assert len(segment_by_segment) and _channel_library(tmp_path, "once", water_mask=water).equals(segment_by_segment)
+
+
+@pytest.mark.parametrize("ids", [[0, 1, 2, 3], [7, 3, 3, 1], [1, 1, 2, 2]])
+def test_a_segments_row_is_the_first_with_its_id(ids):
+    info = np.array([[10 * i, 0, 1, stream_id] for i, stream_id in enumerate(ids)])
+    assert [L._segment_row(stream_id, info) for stream_id in ids] == [ids.index(stream_id) for stream_id in ids]
+    with pytest.raises(ValueError, match="not found"):
+        L._segment_row(9, info)
+
+
 def test_a_workspace_widens_td_r_with_its_channel():
     fil, fdr, info, water = _channel()
     channel = L._channel_cells(fdr, info, water)
@@ -1304,3 +1340,22 @@ def test_a_sparse_fill_reads_as_the_raster_and_a_dense_one_is_the_raster(tmp_pat
 def test_the_water_mask_must_be_on_the_dem_s_grid(tmp_path):
     with pytest.raises(ValueError, match="water_mask has shape"):
         _channel_library(tmp_path, "bad", water_mask=np.ones((5, 5), np.uint8))
+
+
+def test_marking_a_path_that_ends_in_a_loop_goes_round_it_once_or_twice():
+    from curve2flood.spreaders.fldpln.workspace import _mark_path
+
+    class Counted(list):
+        reads = 0
+
+        def __getitem__(self, i):
+            Counted.reads += 1
+            return super().__getitem__(i)
+
+    n = 50_000  # the pixels of every path; this one's are 0 to 99, then round 100 to 299
+    below = Counted([*range(1, 300), 100, *[-1] * (n - 300)])
+    excluded, none = np.zeros(n, bool), np.zeros(n, np.int64)
+    _mark_path.py_func(excluded, 0, np.arange(n), below, none, none, none, True)
+
+    assert np.array_equal(np.flatnonzero(excluded), np.arange(1, 300))
+    assert Counted.reads < 1500
